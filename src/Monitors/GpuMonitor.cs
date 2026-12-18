@@ -11,7 +11,8 @@ public class GpuMonitor : IActivityMonitor
     private const int SAMPLE_DELAY_MS = 1000;
 
     private readonly PerformanceCounterCategory _category = new PerformanceCounterCategory(CATEGORY_NAME);
-    private readonly Dictionary<string, PerformanceCounter> _counters = new Dictionary<string, PerformanceCounter>();
+    // Last raw sample per engine instance, the baseline for the next reading.
+    private readonly Dictionary<string, CounterSample> _baselines = new Dictionary<string, CounterSample>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, string> _nameCache = new Dictionary<int, string>();
 
     public AppState ActiveState => AppState.Gaming;
@@ -188,80 +189,91 @@ public class GpuMonitor : IActivityMonitor
     }
 
     /// <summary>
-    /// Returns total GPU utilization across all engines.
+    /// Reads the utilization samples of every GPU engine in one pass.
+    /// A PerformanceCounter per instance re-read and re-parsed the whole
+    /// category on every NextValue() (hundreds of instances, ~0.5 s CPU
+    /// per cycle); one ReadCategory() costs a few milliseconds.
     /// </summary>
-    public float GetTotalUtilization()
+    private InstanceDataCollection? ReadUtilizationSamples()
     {
-        string[] instanceNames;
-
         try
         {
-            instanceNames = _category.GetInstanceNames();
+            return _category.ReadCategory()[COUNTER_NAME];
         }
         catch (Exception ex)
         {
             Log.Error($"[CRITICAL ERROR] Cannot access GPU performance counters: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Returns total GPU utilization across all engines.
+    /// An engine seen last cycle is measured against last cycle's sample
+    /// (average over the whole cycle); a new one gets a fresh baseline
+    /// and a one-second window.
+    /// </summary>
+    public float GetTotalUtilization()
+    {
+        // 1. Baselines for new instances only.
+        InstanceDataCollection? first = ReadUtilizationSamples();
+        if (first == null)
+        {
             return 0;
         }
 
-        if (instanceNames.Length == 0)
+        if (first.Count == 0)
         {
+            _baselines.Clear();
             LastUtilization = 0;
+            LastTopPid = 0;
+            LastTopPercent = 0;
             return 0;
         }
 
-        // 1. Clean up non-existent counters
-        var expiredKeys = _counters.Keys
-            .Where(k => !instanceNames.Contains(k))
-            .ToList();
-
-        foreach (var key in expiredKeys)
+        foreach (InstanceData data in first.Values)
         {
-            try { _counters[key].Dispose(); }
-            catch { }
-            _counters.Remove(key);
+            _baselines.TryAdd(data.InstanceName, data.Sample);
         }
 
-        // 2. Initialize new counters
-        foreach (string instanceName in instanceNames)
-        {
-            if (_counters.ContainsKey(instanceName))
-            {
-                continue;
-            }
-
-            try
-            {
-                var newCounter = new PerformanceCounter(CATEGORY_NAME, COUNTER_NAME, instanceName, true);
-                _counters.Add(instanceName, newCounter);
-                newCounter.NextValue();
-            }
-            catch { }
-        }
-
-        if (_counters.Count == 0)
-        {
-            LastUtilization = 0;
-            return 0;
-        }
-
-        // 3. Wait for valid sample, then sum all engines
+        // 2. Wait for a valid sample, then sum all engines.
         Thread.Sleep(SAMPLE_DELAY_MS);
+
+        InstanceDataCollection? second = ReadUtilizationSamples();
+        if (second == null)
+        {
+            // Fail-open: an unreadable GPU counts as inactive.
+            LastUtilization = 0;
+            return 0;
+        }
 
         float total = 0;
         var perPid = new Dictionary<int, float>();
-        foreach (var pair in _counters)
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (InstanceData data in second.Values)
         {
-            try
+            seen.Add(data.InstanceName);
+            if (_baselines.TryGetValue(data.InstanceName, out CounterSample previous))
             {
-                float value = pair.Value.NextValue();
-                total += value;
-                if (TryParsePid(pair.Key, out int pid))
+                try
                 {
-                    perPid[pid] = perPid.TryGetValue(pid, out float current) ? current + value : value;
+                    float value = CounterSample.Calculate(previous, data.Sample);
+                    total += value;
+                    if (TryParsePid(data.InstanceName, out int pid))
+                    {
+                        perPid[pid] = perPid.TryGetValue(pid, out float current) ? current + value : value;
+                    }
                 }
+                catch { }
             }
-            catch { }
+
+            _baselines[data.InstanceName] = data.Sample;
+        }
+
+        // 3. Forget engines of ended processes.
+        foreach (string key in _baselines.Keys.Where(k => !seen.Contains(k)).ToList())
+        {
+            _baselines.Remove(key);
         }
 
         LastUtilization = total;

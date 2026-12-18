@@ -43,6 +43,24 @@ Every ~15 min the engine logs a `[Perf]` line (managed heap + working
 set, `Debug` level) so memory growth can be eyeballed over long
 sessions. Run with `--debug-logs` for per-cycle details.
 
+`settings.json` is checked every cycle, but only re-read when its
+write time or size differs from the last successful parse (inequality,
+not "newer": a restored backup can carry an older timestamp). The stamp
+is taken before reading and kept only after a clean parse, so a racing
+or half-written save is retried next cycle.
+
+The trigger reason (game name from metadata or a window title) is made
+single-line and capped at 60 characters with an ellipsis; the tray
+tooltip is also capped at its 127-character hard limit
+(`NotifyIcon.Text` throws above it).
+
+Unhandled exceptions are logged with a `[Crash]` tag (`Program.cs`).
+On the UI thread the app logs and keeps running instead of showing the
+WinForms crash dialog; power requests live on the engine thread anyway.
+On other threads the process still terminates, but the reason is
+flushed to the log first. Toast activation runs on a background thread
+and has its own catch (`[Toast ERROR]`).
+
 State toasts carry a fixed tag, so each new one replaces the previous
 instead of piling up in the notification center.
 
@@ -58,11 +76,31 @@ A state change aborts it, and so does keyboard/mouse input seen in
 two separate cycles: one stray event (mouse jitter, software that
 injects input) no longer counts as the user coming back. Each input
 hit is logged as `[Shutdown] Input during grace period (n/2)`.
+Another app keeping the display on (`ES_DISPLAY_REQUIRED` in
+`CallNtPowerInformation(SystemExecutionState)`, readable without admin)
+in two cycles in a row aborts too: browsers, Discord and video players
+hold it while a video plays and drop it on pause, so watching a video or
+stream without touching anything counts as being there. Our own display
+request is released outside `Gaming`, so in `Idle` the flag always
+belongs to someone else. Logged as `[Shutdown] Another app keeps the
+display on (n/2)`; if the state cannot be read this check is skipped
+(fail-open). It also aborts the final countdown.
 Surviving silence triggers a one-minute force toast with a countdown
-that updates in place (no re-popup each cycle) and a Cancel button, then
-`shutdown /s /t 5`. Cancel also runs `shutdown /a` for safety. The app
+that updates in place (no re-popup each cycle) and a Cancel button,
+plus an always-on-top countdown window (`ShutdownCountdownForm`, shown
+without taking focus, with a sound): toasts are held back silently by
+Do Not Disturb, a window is not. Then `shutdown /s /t 5`. Cancel (toast
+or window) also runs `shutdown /a` for safety. The app
 itself never schedules anything with the OS before the final moment,
 so killing it mid-countdown cancels everything implicitly.
+
+Download episodes are logged for tuning the detector (no behavior
+attached): `[DL Episode] Started` / `Ended` lines cover each stretch the
+download source stays active, including ones masked by `Gaming`. The end
+line gives the duration (exit hysteresis included), the approximate
+bytes (I/O rate × time, disk and network together), the peak rate with
+its process, how it relates to Gaming (started while Gaming / N min
+after Gaming ended) and whether it ever showed as `Downloading`.
 
 Adding a monitor = a class with `ActiveState` + `CheckActive()` +
 `DescribeActive()` (`Monitors/IActivityMonitor`) plus one line
@@ -82,7 +120,11 @@ safely falls back to normal hysteresis.
 - **XInputMonitor** — polls XInput slots for Xbox-compatible gamepads
   (buttons, triggers, sticks with dead zones). Degrades silently
   without `xinput1_4.dll`.
-- **GpuMonitor** — sums `GPU Engine/*/Utilization Percentage` across
+- **GpuMonitor** — one `PerformanceCounterCategory.ReadCategory()` per
+  sample (a `PerformanceCounter` per instance re-read the whole category
+  on every `NextValue()`: hundreds of instances, ~0.5 s CPU per cycle;
+  now a few ms). Engines seen last cycle are measured against last
+  cycle's raw sample, new ones get a 1 s window. Sums `GPU Engine/*/Utilization Percentage` across
   all engines. Works with any WDDM GPU (NVIDIA / AMD / Intel).
 - **NetworkMonitor / ProcessMonitor** — per-process `IO Data Bytes/sec`
   for `steam` and `gamingservicesnet`. Counters are cached and cleaned
@@ -97,6 +139,9 @@ safely falls back to normal hysteresis.
 - **TrayApplicationContext** — notify icon (generated per-state icon
   with a Teams-like presence dot via `TrayIconFactory`), context menu,
   update orchestration, shutdown. No monitoring logic.
+- **ShutdownCountdownForm** — always-on-top window for the final
+  shutdown minute (countdown + Cancel), opened and closed by engine
+  events; visible under Do Not Disturb, unlike toasts.
 - **SettingsForm** — borderless dark flyout near the tray: live GPU
   load, state with trigger reason and duration, threshold slider,
   autostart toggle, version. Auto-closes on outside click

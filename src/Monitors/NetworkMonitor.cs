@@ -42,6 +42,14 @@ public class NetworkMonitor : IActivityMonitor, IDisposable
 
     public float LastActiveRateMbps { get; private set; }
 
+    /// <summary>
+    /// Last cycle's I/O rate summed over all tracked processes, active or
+    /// not, and the busiest of them. Used for download episode statistics.
+    /// </summary>
+    public float LastTotalBytesPerSec { get; private set; }
+
+    public string LastBusiestName { get; private set; } = string.Empty;
+
     public bool CheckActive() => CheckAllDownloads();
 
     public string DescribeActive() => string.IsNullOrEmpty(LastActiveName)
@@ -62,6 +70,7 @@ public class NetworkMonitor : IActivityMonitor, IDisposable
         catch (Exception ex)
         {
             Log.Error($"[CRITICAL ERROR] Cannot access Process performance counters: {ex.Message}");
+            LastTotalBytesPerSec = 0;
             return false;
         }
 
@@ -70,10 +79,20 @@ public class NetworkMonitor : IActivityMonitor, IDisposable
         bool isAnyActive = false;
         string topName = string.Empty;
         float topRateMB = 0;
+        float totalRate = 0;
+        float busiestRate = -1;
+        string busiestName = string.Empty;
 
         foreach (var monitor in _monitors.Values)
         {
             float rate = monitor.GetTotalRateBytesPerSec(allInstanceNames);
+            totalRate += rate;
+            if (rate > busiestRate)
+            {
+                busiestRate = rate;
+                busiestName = monitor.BaseName;
+            }
+
             bool isActive = rate > DOWNLOAD_THRESHOLD_BYTES_PER_SEC;
             float rateMB = rate / (1024f * 1024f);
 
@@ -92,6 +111,8 @@ public class NetworkMonitor : IActivityMonitor, IDisposable
 
         LastActiveName = isAnyActive ? topName : string.Empty;
         LastActiveRateMbps = isAnyActive ? topRateMB : 0;
+        LastTotalBytesPerSec = totalRate;
+        LastBusiestName = busiestName;
 
         return isAnyActive;
     }

@@ -9,11 +9,14 @@ using System.IO.Compression;
 
 public class TrayApplicationContext : ApplicationContext
 {
+    private const int MaxTrayTextLength = 127;
+
     private readonly NotifyIcon trayIcon;
     private readonly Bitmap _baseTrayBitmap;
     private readonly SynchronizationContext? _uiContext;
     private readonly ActivityEngine _engine = new ActivityEngine();
     private SettingsForm? _settingsForm;
+    private ShutdownCountdownForm? _countdownForm;
     private DateTime _flyoutClosedAt = DateTime.MinValue;
     private volatile bool _updateInProgress;
     private readonly string? _justUpdatedTo;
@@ -22,7 +25,7 @@ public class TrayApplicationContext : ApplicationContext
     {
         _justUpdatedTo = justUpdatedTo;
 
-        LoggingConfig.ConfigureLogger();
+        // The logger is configured in Program.Main, before the crash handlers.
         AppSettings.Load();
         CleanStaleUpdateFiles();
 
@@ -71,6 +74,8 @@ public class TrayApplicationContext : ApplicationContext
         }
 
         _engine.StateChanged += OnEngineStateChanged;
+        _engine.ShutdownCountdownStarted += endsAtMs => PostToUi(() => ShowCountdownWindow(endsAtMs));
+        _engine.ShutdownCountdownEnded += () => PostToUi(CloseCountdownWindow);
         _engine.Start();
 
         // Fire-and-forget update check, must not block startup
@@ -89,9 +94,11 @@ public class TrayApplicationContext : ApplicationContext
         // Called on the engine worker thread, marshal UI work to the UI thread
         void apply()
         {
-            trayIcon.Text = _engine.CurrentState == AppState.Idle
+            // NotifyIcon.Text throws above 127 characters. Reason is already
+            // capped by the engine; this guards the hard limit regardless.
+            trayIcon.Text = TextLimit.Fit(_engine.CurrentState == AppState.Idle
                 ? $"Gaming Monitor - {_engine.CurrentState}"
-                : $"Gaming Monitor - {_engine.CurrentState} ({_engine.Reason})";
+                : $"Gaming Monitor - {_engine.CurrentState} ({_engine.Reason})", MaxTrayTextLength);
             SetTrayIcon(_engine.CurrentState);
 
             var menu = trayIcon.ContextMenuStrip;
@@ -113,6 +120,54 @@ public class TrayApplicationContext : ApplicationContext
         {
             apply();
         }
+    }
+
+    /// <summary>
+    /// Runs UI work on the UI thread. Engine events arrive on other threads.
+    /// </summary>
+    private void PostToUi(Action action)
+    {
+        if (_uiContext != null)
+        {
+            _uiContext.Post(_ => action(), null);
+        }
+        else
+        {
+            action();
+        }
+    }
+
+    private void ShowCountdownWindow(long endsAtMs)
+    {
+        CloseCountdownWindow();
+        try
+        {
+            var form = new ShutdownCountdownForm(endsAtMs, () => _engine.CancelShutdown());
+            form.FormClosed += (s, e) =>
+            {
+                if (_countdownForm == form)
+                {
+                    _countdownForm = null;
+                }
+            };
+            _countdownForm = form;
+            form.Show();
+        }
+        catch (Exception ex)
+        {
+            // The toast still carries the countdown and its Cancel button.
+            Log.Error($"[Shutdown ERROR] Failed to show countdown window: {ex.Message}");
+        }
+    }
+
+    private void CloseCountdownWindow()
+    {
+        if (_countdownForm != null && !_countdownForm.IsDisposed)
+        {
+            _countdownForm.Close();
+        }
+
+        _countdownForm = null;
     }
 
     private void TrayIcon_MouseClick(object? sender, MouseEventArgs e)

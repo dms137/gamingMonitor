@@ -84,6 +84,8 @@ public partial class SettingsForm : Form
         {
             Location = new Point(20, 52),
             AutoSize = true,
+            // Game names can contain '&': show it, not a mnemonic underline.
+            UseMnemonic = false,
             Font = new Font("Segoe UI", 11, FontStyle.Regular),
             ForeColor = TextColor,
             BackColor = BgColor
@@ -478,13 +480,22 @@ public partial class SettingsForm : Form
 
     private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && !IsDisposed &&
+        // IsHandleCreated: BeginInvoke throws once the handle is gone, and an
+        // exception must never escape a native hook callback.
+        if (nCode >= 0 && !IsDisposed && IsHandleCreated &&
             (wParam == (IntPtr)NativeMethods.WM_LBUTTONDOWN || wParam == (IntPtr)NativeMethods.WM_RBUTTONDOWN || wParam == (IntPtr)NativeMethods.WM_MBUTTONDOWN))
         {
             NativeMethods.POINT pt = Marshal.PtrToStructure<NativeMethods.POINT>(lParam);
             if (!Bounds.Contains(pt.X, pt.Y))
             {
-                BeginInvoke(Close);
+                try
+                {
+                    BeginInvoke(Close);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Handle destroyed between the check and the call.
+                }
             }
         }
 

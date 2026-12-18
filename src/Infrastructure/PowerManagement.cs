@@ -8,8 +8,38 @@ public static partial class PowerManagement
     private const uint ES_DISPLAY_REQUIRED = 0x00000002;
     private const uint ES_SYSTEM_REQUIRED = 0x00000001;
 
+    // POWER_INFORMATION_LEVEL.SystemExecutionState: the combined execution
+    // state every process currently asks for. Readable without admin rights.
+    private const int SystemExecutionStateLevel = 16;
+
     [LibraryImport("Kernel32.dll")]
     private static partial uint SetThreadExecutionState(uint esFlags);
+
+    [LibraryImport("powrprof.dll")]
+    private static partial uint CallNtPowerInformation(int informationLevel, IntPtr inputBuffer, uint inputBufferLength, out uint outputBuffer, uint outputBufferLength);
+
+    /// <summary>
+    /// Reports whether any process asks Windows to keep the display on.
+    /// Video players and browsers do this while a video plays (and drop it
+    /// on pause), so it is a good "someone is watching" signal. Includes
+    /// our own request: only meaningful while we do not hold the display.
+    /// Returns false when the state cannot be read.
+    /// </summary>
+    public static bool TryIsDisplayRequiredBySystem(out bool required)
+    {
+        try
+        {
+            if (CallNtPowerInformation(SystemExecutionStateLevel, IntPtr.Zero, 0, out uint state, sizeof(uint)) == 0)
+            {
+                required = (state & ES_DISPLAY_REQUIRED) != 0;
+                return true;
+            }
+        }
+        catch { }
+
+        required = false;
+        return false;
+    }
 
     private static uint _currentExecutionState = ES_CONTINUOUS;
 

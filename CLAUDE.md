@@ -28,16 +28,17 @@ dotnet publish src/GamingMonitor.csproj -p:PublishProfile=FolderProfile
 
 | File | Role |
 |---|---|
-| `src/Program.cs` | entry: `--apply-update` helper mode, mutex, `--updated`, `--debug-logs`, toast activation routing (`action=` args) |
+| `src/Program.cs` | entry: `--apply-update` helper mode, mutex, `--updated`, `--debug-logs`, logger + `[Crash]` handlers (before any window), toast activation routing (`action=` args) |
 | `src/Monitors/ActivityEngine.cs` | worker thread loop, state resolution, AFK timeout, shutdown-after-download state machine |
 | `src/Monitors/MonitoredSource.cs` | exit hysteresis per source (counter 0 = just active; active while `counter <= threshold`; starts inactive) |
 | `src/Monitors/IActivityMonitor.cs` | `ActiveState`, `CheckActive()`, `DescribeActive()`, optional `IsDefinitivelyInactive()` |
-| `src/Monitors/GpuMonitor.cs` | sums **all** `GPU Engine` counters; top-PID → friendly name (`FileDescription → ProductName → window title → exe`) |
+| `src/Monitors/GpuMonitor.cs` | one `ReadCategory()` per sample, sums **all** `GPU Engine` instances (never a `PerformanceCounter` per instance: each `NextValue()` re-reads the whole category); top-PID → friendly name (`FileDescription → ProductName → window title → exe`) |
 | `src/Monitors/NetworkMonitor.cs` + `ProcessMonitor.cs` | "downloads" = per-process `IO Data Bytes/sec` (disk+network!) for `DownloadProcesses`, >1.25 MB/s |
 | `src/Monitors/DualSenseMonitor.cs` | HidSharp, reads ONE raw report per cycle, fixed byte offsets |
 | `src/Monitors/XInputMonitor.cs` | `XInputGetState` snapshot per slot |
 | `src/Monitors/GamepadMonitor.cs` | `Windows.Gaming.Input.RawGameController` snapshot |
-| `src/Infrastructure/AppSettings.cs` | static settings, `assets\settings.json` next to exe, `Reload()` every cycle unless `_dirty` |
+| `src/Infrastructure/AppSettings.cs` | static settings, `assets\settings.json` next to exe, `Reload()` every cycle unless `_dirty`, re-reads only when (mtime, size) changed |
+| `src/Infrastructure/TextLimit.cs` | `Fit()` caps UI text with an ellipsis (tray tooltip hard limit 127) |
 | `src/Infrastructure/PowerManagement.cs` | `SetThreadExecutionState` — per-thread API, called from the engine thread |
 | `src/Infrastructure/NotificationHelper.cs` | all toasts; tags `gm-state`, `gm-shutdown` |
 | `src/Ui/TrayApplicationContext.cs` | tray icon/menu, marshals `StateChanged` to UI via `SynchronizationContext`, download-update orchestration, `Shutdown()` |
@@ -55,9 +56,13 @@ dotnet publish src/GamingMonitor.csproj -p:PublishProfile=FolderProfile
 6. Power + `StateChanged` only on transitions (and on the first cycle).
    Power requests are released by the worker itself when it stops.
 7. Shutdown: `Downloading → Idle` arms grace; a state change, or keyboard/mouse
-   input in 2 separate cycles, aborts it (each hit is logged); then a 60s
-   countdown toast updated in place (only Cancel or new activity aborts) →
-   `shutdown /s /t 5`. Shutdown state is guarded by `_shutdownLock`
+   input in 2 separate cycles, or another app holding `ES_DISPLAY_REQUIRED`
+   (a playing video) 2 cycles in a row, aborts it (each hit is logged); then
+   a 60s countdown toast updated in place + always-on-top
+   `ShutdownCountdownForm` (only Cancel, new activity or a held display
+   aborts) → `shutdown /s /t 5`.
+8. `[DL Episode]` lines log each download-source episode (duration, ~MB,
+   peak, relation to Gaming) — diagnostics only, for tuning the detector. Shutdown state is guarded by `_shutdownLock`
    (toast Cancel arrives on another thread).
 
 Timers use `Environment.TickCount64` (monotonic). `AppSettings` is guarded by

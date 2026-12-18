@@ -40,6 +40,9 @@ public static class AppSettings
     private static bool _dirty;
     private static string? _lastLoadError;
 
+    // (write time, size) of settings.json as last parsed by Reload; null forces a read.
+    private static (DateTime WriteTimeUtc, long Length)? _loadedStamp;
+
     // The flyout (UI thread) writes while the engine (worker) reloads every
     // cycle. Without the lock a slider change landing between the _dirty
     // check and the file read was silently reverted.
@@ -225,12 +228,39 @@ public static class AppSettings
         }
     }
 
+    /// <summary>
+    /// Write time and size of settings.json, or null when it is missing or
+    /// cannot be read (fail-open: no stamp means "read the file").
+    /// </summary>
+    private static (DateTime WriteTimeUtc, long Length)? ReadFileStamp()
+    {
+        try
+        {
+            var info = new FileInfo(_settingsPath);
+            return info.Exists ? (info.LastWriteTimeUtc, info.Length) : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     private static void ReloadCore()
     {
         // Never clobber edits the user made but has not saved yet: the
         // settings form persists on close, so a cycle in between would
         // otherwise read the old file and silently revert the change.
         if (_dirty)
+        {
+            return;
+        }
+
+        // Skip the read while the file is unchanged. Stamp taken BEFORE
+        // reading: a write racing the read costs one extra read next cycle
+        // instead of a missed edit. Compared for inequality, not "newer":
+        // a copied or restored file can carry an older timestamp.
+        var stamp = ReadFileStamp();
+        if (stamp != null && stamp == _loadedStamp)
         {
             return;
         }
@@ -247,6 +277,11 @@ public static class AppSettings
         int oldShutdown = ShutdownGraceMinutes;
 
         Load(log: false);
+
+        // Trust the stamp only after a clean parse: a read that caught an
+        // editor mid-save may already carry the final timestamp, and must
+        // be retried next cycle.
+        _loadedStamp = _lastLoadError == null ? stamp : null;
 
         if (GpuThresholdPercent != oldThreshold ||
             ShowStateNotifications != oldNotifications ||

@@ -14,6 +14,11 @@
 - App log: `logs\monitor_log.txt` next to the exe (daily rolling,
   `Information` and above). Run with `--debug-logs` for per-cycle
   details (GPU/download rates, memory telemetry).
+- Unexpected shutdown or download: look for `[DL Episode]` (one
+  summary per download: duration, ~MB, peak rate, relation to Gaming)
+  and `[Shutdown]` lines (grace start, every abort reason).
+- Something broke without a dialog: look for `[Crash]` (unhandled
+  exception with stack trace) and `[Toast ERROR]` lines.
 - Updater trace: `%TEMP%\GamingMonitor\update.log` — every self-update
   step, including why a file copy was skipped.
 

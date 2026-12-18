@@ -4,6 +4,7 @@ using GamingMonitor.Infrastructure;
 using GamingMonitor.Ui;
 using GamingMonitor.Updating;
 using Microsoft.Toolkit.Uwp.Notifications;
+using Serilog;
 using System.Diagnostics;
 
 public static partial class Program
@@ -37,6 +38,10 @@ public static partial class Program
 
         LoggingConfig.DebugLogs = args.Contains("--debug-logs");
 
+        // Logger first, so the crash handlers below have somewhere to write.
+        LoggingConfig.ConfigureLogger();
+        RegisterCrashHandlers();
+
         // Mandatory initialization of AUMID and Toast Manager
         const string MyAumid = "dms137.GamingMonitor";
         NotificationAumidHelper.SetCurrentProcessExplicitAppUserModelID(MyAumid);
@@ -49,31 +54,67 @@ public static partial class Program
         // Toast clicks (fire on a background thread)
         ToastNotificationManagerCompat.OnActivated += toastArgs =>
         {
-            ToastArguments parsed = ToastArguments.Parse(toastArgs.Argument);
-            string action = parsed.Contains("action") ? parsed["action"] : string.Empty;
-            if (action == "openRelease" && parsed.Contains("url"))
+            // Background thread: nothing catches an exception here for us.
+            try
             {
-                Process.Start(new ProcessStartInfo(parsed["url"]) { UseShellExecute = true });
+                ToastArguments parsed = ToastArguments.Parse(toastArgs.Argument);
+                string action = parsed.Contains("action") ? parsed["action"] : string.Empty;
+                if (action == "openRelease" && parsed.Contains("url"))
+                {
+                    Process.Start(new ProcessStartInfo(parsed["url"]) { UseShellExecute = true });
+                }
+                else if (action == "downloadUpdate" && parsed.Contains("tag") && parsed.Contains("zip"))
+                {
+                    context.DownloadAndApplyUpdate(parsed["tag"], parsed["zip"]);
+                }
+                else if (action == "skipUpdate" && parsed.Contains("tag"))
+                {
+                    UpdateChecker.SkipVersion(parsed["tag"]);
+                }
+                else if (action == "cancelShutdown")
+                {
+                    context.CancelShutdown();
+                }
+                else
+                {
+                    context.ShowSettings();
+                }
             }
-            else if (action == "downloadUpdate" && parsed.Contains("tag") && parsed.Contains("zip"))
+            catch (Exception ex)
             {
-                context.DownloadAndApplyUpdate(parsed["tag"], parsed["zip"]);
-            }
-            else if (action == "skipUpdate" && parsed.Contains("tag"))
-            {
-                UpdateChecker.SkipVersion(parsed["tag"]);
-            }
-            else if (action == "cancelShutdown")
-            {
-                context.CancelShutdown();
-            }
-            else
-            {
-                context.ShowSettings();
+                Log.Error(ex, "[Toast ERROR] Activation failed.");
             }
         };
 
         // Run application using tray context
         Application.Run(context);
+    }
+
+    /// <summary>
+    /// Logs every exception nobody else caught. Must run before any window
+    /// or control is created (SetUnhandledExceptionMode throws after that).
+    /// </summary>
+    private static void RegisterCrashHandlers()
+    {
+        // UI thread: log and keep running instead of the WinForms crash
+        // dialog. Power requests live on the engine thread, so the app
+        // stays useful even if one UI update failed (fail-open).
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (s, e) =>
+            Log.Error(e.Exception, "[Crash] Unhandled UI exception, continuing.");
+
+        // Other threads: the runtime terminates the process after this,
+        // so only make sure the reason reaches the log.
+        AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+        {
+            Log.Fatal(e.ExceptionObject as Exception, $"[Crash] Unhandled exception (terminating: {e.IsTerminating}).");
+            Log.CloseAndFlush();
+        };
+
+        TaskScheduler.UnobservedTaskException += (s, e) =>
+        {
+            Log.Warning(e.Exception, "[Crash] Unobserved task exception.");
+            e.SetObserved();
+        };
     }
 }

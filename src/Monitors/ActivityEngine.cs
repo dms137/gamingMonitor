@@ -17,6 +17,15 @@ public sealed class ActivityEngine : IDisposable
     // back keeps producing input, so it must show up in this many cycles.
     private const int GraceAbortInputCycles = 2;
 
+    // Another app keeping the display on (a playing video, a stream) means
+    // someone is watching. Players drop the request on pause, so it must
+    // hold in this many cycles in a row to rule out a short blip.
+    private const int ShutdownAbortDisplayCycles = 2;
+
+    // Reason is shown in the tray tooltip (hard limit 127 chars incl. prefix),
+    // toasts and the flyout; game names longer than this get an ellipsis.
+    private const int MaxReasonLength = 60;
+
     private readonly DualSenseMonitor _dualSenseMonitor = new DualSenseMonitor();
     private readonly XInputMonitor _xinputMonitor = new XInputMonitor();
     private readonly GamepadMonitor _rawGamepadMonitor = new GamepadMonitor();
@@ -44,8 +53,34 @@ public sealed class ActivityEngine : IDisposable
     private long? _finalEndsAtMs;
     private uint _graceLastInputTick;
     private int _graceInputCycles;
+    private int _displayHeldCycles;
+    private bool _displayCheckFailureLogged;
+
+    // Download episode statistics (worker thread only). An episode spans
+    // the download source being active, Gaming or not, so downloads that
+    // Gaming masks are recorded too. Diagnostics for tuning the detector.
+    private long? _episodeStartMs;
+    private long _episodeLastSampleMs;
+    private double _episodeBytes;
+    private float _episodePeakBytesPerSec;
+    private string _episodeTopName = string.Empty;
+    private string _episodeContext = string.Empty;
+    private bool _episodeShownAsDownloading;
+    private long? _lastGamingEndedMs;
 
     public event Action? StateChanged;
+
+    /// <summary>
+    /// The final shutdown countdown started. Carries its end on the
+    /// Environment.TickCount64 scale. Raised on the worker thread.
+    /// </summary>
+    public event Action<long>? ShutdownCountdownStarted;
+
+    /// <summary>
+    /// The final shutdown countdown is over: canceled, aborted or fired.
+    /// Raised on the worker thread or the thread that canceled it.
+    /// </summary>
+    public event Action? ShutdownCountdownEnded;
 
     public AppState CurrentState { get; private set; } = AppState.Idle;
     public string Reason { get; private set; } = "No activity";
@@ -197,6 +232,51 @@ public sealed class ActivityEngine : IDisposable
         return _graceInputCycles >= GraceAbortInputCycles;
     }
 
+    /// <summary>
+    /// Reports when another app has kept the display on for several cycles
+    /// in a row, e.g. a video or stream is playing: someone is watching even
+    /// without touching the keyboard. Our own display request is released
+    /// outside Gaming and the shutdown only runs in Idle, so a held display
+    /// belongs to someone else. Fail-open: if the state cannot be read, this
+    /// check never aborts (the other checks still run). Caller holds _shutdownLock.
+    /// </summary>
+    private bool IsSomeoneWatching()
+    {
+        if (IsDisplayControlled)
+        {
+            _displayHeldCycles = 0;
+            return false;
+        }
+
+        if (!PowerManagement.TryIsDisplayRequiredBySystem(out bool held))
+        {
+            if (!_displayCheckFailureLogged)
+            {
+                _displayCheckFailureLogged = true;
+                Log.Warning("[Shutdown] Cannot read the system display request; video check skipped.");
+            }
+
+            _displayHeldCycles = 0;
+            return false;
+        }
+
+        if (!held)
+        {
+            if (_displayHeldCycles > 0)
+            {
+                Log.Information("[Shutdown] Display request released by the other app.");
+            }
+
+            _displayHeldCycles = 0;
+            return false;
+        }
+
+        _displayHeldCycles++;
+        Log.Information($"[Shutdown] Another app keeps the display on, e.g. a playing video " +
+            $"({_displayHeldCycles}/{ShutdownAbortDisplayCycles}).");
+        return _displayHeldCycles >= ShutdownAbortDisplayCycles;
+    }
+
     private void MainCheckLoop()
     {
         // The first cycle always reports, so startup shows the same
@@ -282,6 +362,7 @@ public sealed class ActivityEngine : IDisposable
             Log.Error("[Engine ERROR] Activity check timed out; keeping previous source states.");
         }
 
+        bool downloadSampled = false;
         foreach (var (source, task) in started)
         {
             if (!task.IsCompletedSuccessfully)
@@ -298,6 +379,11 @@ public sealed class ActivityEngine : IDisposable
             }
 
             source.Update(active);
+            if (source == _downloadSource)
+            {
+                downloadSampled = true;
+            }
+
             if (active && source.Monitor is DualSenseMonitor or XInputMonitor or GamepadMonitor)
             {
                 _lastGamepadInputMs = Environment.TickCount64;
@@ -330,6 +416,8 @@ public sealed class ActivityEngine : IDisposable
             reason = "AFK timeout";
         }
 
+        reason = NormalizeReason(reason);
+
         if (firstCycle || newlyCalculatedState != CurrentState)
         {
             firstCycle = false;
@@ -354,10 +442,100 @@ public sealed class ActivityEngine : IDisposable
             Reason = reason;
         }
 
+        TrackDownloadEpisode(previousState, downloadSampled);
+
         lock (_shutdownLock)
         {
             UpdateShutdownTracking(previousState, CurrentState);
         }
+    }
+
+    /// <summary>
+    /// Logs one summary per download episode: how long the download source
+    /// stayed active (exit hysteresis included), roughly how many bytes
+    /// passed (I/O counter: disk and network), the peak rate, the busiest
+    /// process and how it relates to Gaming. Pure diagnostics, so false
+    /// downloads (e.g. Steam writing caches after a game) can be told apart
+    /// from real ones later. Never changes any state.
+    /// </summary>
+    private void TrackDownloadEpisode(AppState previousState, bool sampled)
+    {
+        long now = Environment.TickCount64;
+        if (previousState == AppState.Gaming && CurrentState != AppState.Gaming)
+        {
+            _lastGamingEndedMs = now;
+        }
+
+        bool active = _downloadSource.IsTrulyActive;
+        if (active && _episodeStartMs == null)
+        {
+            _episodeStartMs = now;
+            // The first sample stands for the whole cycle that led to it.
+            _episodeLastSampleMs = now - AppSettings.CheckIntervalMs;
+            _episodeBytes = 0;
+            _episodePeakBytesPerSec = 0;
+            _episodeTopName = _networkMonitor.LastBusiestName;
+            _episodeShownAsDownloading = false;
+            _episodeContext = previousState == AppState.Gaming || CurrentState == AppState.Gaming
+                ? "started while Gaming"
+                : _lastGamingEndedMs is long endedMs
+                    ? $"started {FormatDuration(now - endedMs)} after Gaming ended"
+                    : "no Gaming before it";
+
+            Log.Information($"[DL Episode] Started: {_episodeTopName} " +
+                $"{_networkMonitor.LastTotalBytesPerSec / 1048576f:F1} MB/s, {_episodeContext}.");
+        }
+
+        if (_episodeStartMs == null)
+        {
+            return;
+        }
+
+        if (sampled)
+        {
+            float rate = _networkMonitor.LastTotalBytesPerSec;
+            _episodeBytes += rate * (now - _episodeLastSampleMs) / 1000.0;
+            _episodeLastSampleMs = now;
+            if (rate > _episodePeakBytesPerSec)
+            {
+                _episodePeakBytesPerSec = rate;
+                _episodeTopName = _networkMonitor.LastBusiestName;
+            }
+        }
+
+        if (CurrentState == AppState.Downloading)
+        {
+            _episodeShownAsDownloading = true;
+        }
+
+        if (!active)
+        {
+            Log.Information($"[DL Episode] Ended: {FormatDuration(now - _episodeStartMs.Value)}, " +
+                $"~{_episodeBytes / 1048576:F0} MB, peak {_episodePeakBytesPerSec / 1048576f:F1} MB/s ({_episodeTopName}), " +
+                $"{_episodeContext}, shown as Downloading: {(_episodeShownAsDownloading ? "yes" : "no")}, " +
+                $"now {CurrentState}.");
+            _episodeStartMs = null;
+        }
+    }
+
+    /// <summary>
+    /// Display names come from foreign metadata or window titles of any
+    /// length: make them one line and cap them for tray, toast and flyout.
+    /// </summary>
+    private static string NormalizeReason(string reason)
+    {
+        string text = string.Join(' ', reason.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return TextLimit.Fit(text, MaxReasonLength);
+    }
+
+    private static string FormatDuration(long ms)
+    {
+        var span = TimeSpan.FromMilliseconds(Math.Max(0, ms));
+        return span.TotalHours >= 1
+            ? $"{(int)span.TotalHours} h {span.Minutes} min"
+            : span.TotalMinutes >= 1
+                ? $"{span.Minutes} min {span.Seconds} s"
+                : $"{span.Seconds} s";
     }
 
     /// <summary>
@@ -381,6 +559,7 @@ public sealed class ActivityEngine : IDisposable
             _graceEndsAtMs = now + graceMinutes * 60_000L;
             _finalEndsAtMs = null;
             _graceInputCycles = 0;
+            _displayHeldCycles = 0;
             TryGetLastInputTick(out _graceLastInputTick);
             Log.Information($"[Shutdown] Downloads finished, grace period started ({graceMinutes} min).");
         }
@@ -394,6 +573,12 @@ public sealed class ActivityEngine : IDisposable
             if (currentState != AppState.Idle)
             {
                 DisarmShutdown("aborted", notifyUser: true);
+                return;
+            }
+
+            if (IsSomeoneWatching())
+            {
+                DisarmShutdown("aborted: another app keeps the display on", notifyUser: true);
                 return;
             }
 
@@ -436,21 +621,38 @@ public sealed class ActivityEngine : IDisposable
                 return;
             }
 
+            if (IsSomeoneWatching())
+            {
+                DisarmShutdown("aborted: another app keeps the display on");
+                return;
+            }
+
             if (now >= _graceEndsAtMs.Value)
             {
                 _graceEndsAtMs = null;
                 _finalEndsAtMs = now + 60_000L;
                 NotificationHelper.ShowShutdownCountdownNotification(60);
                 Log.Warning("[Shutdown] Grace over, final countdown started.");
+                ShutdownCountdownStarted?.Invoke(_finalEndsAtMs.Value);
             }
         }
     }
 
+    /// <summary>
+    /// Resets all shutdown tracking. Caller holds _shutdownLock.
+    /// </summary>
     private void ClearShutdownTimers()
     {
+        bool hadFinalCountdown = _finalEndsAtMs != null;
         _graceStartedAtMs = null;
         _graceEndsAtMs = null;
         _finalEndsAtMs = null;
+        _displayHeldCycles = 0;
+
+        if (hadFinalCountdown)
+        {
+            ShutdownCountdownEnded?.Invoke();
+        }
     }
 
     /// <summary>

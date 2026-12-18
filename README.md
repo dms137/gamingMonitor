@@ -14,7 +14,7 @@ gaming, rendering, or downloading games — and lets it sleep otherwise.
 **What it does:**
 - 🎮 Notices gamepad activity (DualSense, XInput, and other HID pads) and GPU load, blocks display sleep and system sleep while you play
 - 📥 Notices Steam/Xbox downloads, blocks system sleep (but lets the display turn off) until they finish
-- 🌙 Optionally shuts the PC down after downloads finish (grace period, any input cancels)
+- 🌙 Optionally shuts the PC down after downloads finish (grace period; input or a playing video cancels)
 - 🔄 Updates itself from GitHub Releases in one click, preserving your settings
 
 ![Settings flyout](docs/screenshots/flyout.png)
@@ -52,9 +52,10 @@ force-releases `Gaming` back to `Idle`, even if the GPU is still busy.
 Downloads stay exempt.
 
 `PC off after download` (default Never) waits out a grace period once
-downloads finish, then shuts the PC down with a cancellable countdown.
-Activity or a few moments of keyboard/mouse use abort it — nothing
-happens while you're around.
+downloads finish, then shuts the PC down with a cancellable countdown
+(a toast plus an always-on-top window, so Do Not Disturb cannot hide it).
+Activity, a few moments of keyboard/mouse use, or a playing video or
+stream abort it — nothing happens while you're around.
 
 Fine-tuning lives in `assets\settings.json` — see
 [Configuration](docs/configuration.md).
